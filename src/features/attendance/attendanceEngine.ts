@@ -449,6 +449,13 @@ export function useAttendanceDb(): {
     }
   }, []);
 
+  // Refetch when an employee is deleted elsewhere in the app
+  useEffect(() => {
+    const onStaffChanged = (): void => { void reload(); };
+    window.addEventListener('washdoor:staff-changed', onStaffChanged);
+    return () => window.removeEventListener('washdoor:staff-changed', onStaffChanged);
+  }, [reload]);
+
   const mergeRecords = useCallback((incoming: AttendanceRecord[]): void => {
     if (!incoming.length) return;
     setDb(prev => {
@@ -500,6 +507,7 @@ const DEFAULT_SHIFT: Shift = {
   start: '09:00',
   end: '18:00',
   breakMin: 60,
+  breakStart: '13:00',
   breakEnd: '14:00',
 };
 
@@ -732,7 +740,7 @@ export function getMatrixCellStatus(
   db: AttendanceDb,
   e: Employee,
   date: string,
-  today: string = todayStr()
+  _today: string = todayStr()
 ): MatrixCellStatus {
   const detail = dayStatus(db, e, date);
   if (detail.rec) {

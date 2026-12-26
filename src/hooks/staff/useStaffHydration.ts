@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@/features/authentication/context/AuthContext';
 import { useEmployees } from './useEmployees';
+import { listAllDepartments } from '@/services/departmentService';
+import { listAllStaffDesignations } from '@/services/staffDesignationService';
 import { useDepartments } from './useDepartments';
 import { useStaffDesignations } from './useStaffDesignations';
 import { staffErrorMessage } from './staffHookUtils';
@@ -10,6 +12,7 @@ import { getPfProfile, updatePfProfile } from '@/services/employeePfService';
 import {
   createDocument,
   deleteDocument,
+  listDocuments,
   updateDocument,
 } from '@/services/employeeDocumentService';
 import { getSharedStores, listStores, subscribeStores, type StoreOption } from '@/services/storeService';
@@ -33,6 +36,11 @@ interface EmployeeDetails {
   pf?: EmployeePfProfileDto;
   esi?: EmployeeEsiProfileDto;
   documents: StaffHydration['documents'];
+}
+
+async function withFreshLists(h: StaffHydration): Promise<StaffHydration> {
+  const [departments, designations] = await Promise.all([listAllDepartments(), listAllStaffDesignations()]);
+  return { ...h, departments, designations };
 }
 
 export function useStaffHydration(): {
@@ -97,13 +105,31 @@ export function useStaffHydration(): {
     [details, baseHydration],
   );
 
+  const {
+    reload: reloadEmployees,
+    employees,
+    loading: employeesLoading,
+    error: employeesError,
+    documentsFor,
+  } = employeesHook;
+  const {
+    reload: reloadDepartments,
+    loading: departmentsLoading,
+    error: departmentsError,
+  } = departmentsHook;
+  const {
+    reload: reloadDesignations,
+    loading: designationsLoading,
+    error: designationsError,
+  } = designationsHook;
+
   const reload = useCallback(async (): Promise<void> => {
     await Promise.all([
-      employeesHook.reload(),
-      departmentsHook.reload(),
-      designationsHook.reload(),
+      reloadEmployees(),
+      reloadDepartments(),
+      reloadDesignations(),
     ]);
-  }, [employeesHook.reload, departmentsHook.reload, designationsHook.reload]);
+  }, [reloadEmployees, reloadDepartments, reloadDesignations]);
 
   useEffect(() => {
     let cancelled = false;
@@ -118,18 +144,18 @@ export function useStaffHydration(): {
         }
         return;
       }
-      if (employeesHook.loading || departmentsHook.loading || designationsHook.loading) return;
+      if (employeesLoading || departmentsLoading || designationsLoading) return;
       setLoading(true);
       try {
         const storeList = await listStores();
         const next: Record<string, EmployeeDetails> = {};
         await Promise.all(
-          employeesHook.employees.map(async employee => {
+          employees.map(async employee => {
             const [compensation, pf, esi, documents] = await Promise.all([
               getCompensation(employee.id).catch(() => undefined),
               getPfProfile(employee.id).catch(() => undefined),
               getEsiProfile(employee.id).catch(() => undefined),
-              employeesHook.documentsFor(employee.id),
+              documentsFor(employee.id),
             ]);
             next[employee.id] = { compensation, pf, esi, documents };
           }),
@@ -137,7 +163,7 @@ export function useStaffHydration(): {
         if (!cancelled) {
           setStores(storeList);
           setDetails(next);
-          setError(employeesHook.error || departmentsHook.error || designationsHook.error);
+          setError(employeesError || departmentsError || designationsError);
         }
       } catch (caught) {
         if (!cancelled) setError(staffErrorMessage(caught));
@@ -152,16 +178,16 @@ export function useStaffHydration(): {
   }, [
     authLoading,
     isAuthenticated,
-    employeesHook.employees,
-    employeesHook.loading,
-    employeesHook.error,
-    employeesHook.documentsFor,
+    employees,
+    employeesLoading,
+    employeesError,
+    documentsFor,
     departmentsHook.departments,
-    departmentsHook.loading,
-    departmentsHook.error,
+    departmentsLoading,
+    departmentsError,
     designationsHook.designations,
-    designationsHook.loading,
-    designationsHook.error,
+    designationsLoading,
+    designationsError,
   ]);
 
   const createStaff = useCallback(
@@ -172,7 +198,7 @@ export function useStaffHydration(): {
         throw new Error(`Employee code ${data.code} already exists (${duplicate.name}). Refresh and use a different code; no new employee was created.`);
       }
       const hydration = hydrationFor('');
-      const ids = resolveReferenceIds(data, hydration);
+      const ids = resolveReferenceIds(data, await withFreshLists(hydration));
       const employee = await employeesHook.create(toCreateEmployeeRequest(data, ids));
       try {
         const [latestComp, latestPf, latestEsi] = await Promise.all([
@@ -201,7 +227,10 @@ export function useStaffHydration(): {
       } catch (caught) {
         const reason = staffErrorMessage(caught);
         await reload();
-        throw new Error(`Employee ${employee.employeeCode} was created, but saving profile/documents failed: ${reason}. Open the employee to complete setup; it was not created again.`);
+        throw new Error(
+          `Employee ${employee.employeeCode} was created, but saving profile/documents failed: ${reason}. Open the employee to complete setup; it was not created again.`,
+          { cause: caught },
+        );
       }
     },
     [employeesHook, hydrationFor, reload, staff],
@@ -216,11 +245,15 @@ export function useStaffHydration(): {
       const runEmployeeUpdate = async (targetCurrent: StaffMember, targetHydration: ReturnType<typeof hydrationFor>) =>
         employeesHook.update(
           id,
-          toUpdateEmployeeRequest(
-            { ...targetCurrent, ...changes },
-            resolveReferenceIds({ ...targetCurrent, ...changes }, targetHydration),
-            targetCurrent.rowVersion ?? 0,
-          ),
+          {
+            ...toUpdateEmployeeRequest(
+              { ...targetCurrent, ...changes },
+              resolveReferenceIds({ ...targetCurrent, ...changes }, await withFreshLists(targetHydration), true),
+              targetCurrent.rowVersion ?? 0,
+            ),
+            // Clear the role only when the person explicitly chose "Unassigned"
+            clearDesignation: changes.role === '' || undefined, clearDepartment: changes.dept === '' || undefined,
+          },
         );
       let employee: Awaited<ReturnType<typeof employeesHook.update>>;
       try {
@@ -240,26 +273,26 @@ export function useStaffHydration(): {
       ]);
 
       const promises: Promise<unknown>[] = [];
-      const compKeys = ['salaryType','baseSalary','payMode','divisor','otRate','allowance','bankName','accountHolder','accountNo','ifsc','bankBranch','upiApp','upiId','upiMobile','weekWorkingDaysDivisor','otMultiplier','pfPercent','esiPercent'] as const;
-      const compTouched = compKeys.some(key => (merged as any)[key] !== (current as any)[key]);
+      const compKeys: readonly (keyof StaffMember)[] = ['salaryType','baseSalary','payMode','divisor','otRate','allowance','bankName','accountHolder','accountNo','ifsc','bankBranch','upiApp','upiId','upiMobile','weekWorkingDaysDivisor','otMultiplier','pfPercent','esiPercent'];
+      const compTouched = compKeys.some(key => merged[key] !== current[key]);
       if (compTouched) {
         const compVersion = latestComp?.version ?? current.compensationVersion ?? 0;
         promises.push(updateCompensation(id, toCompensationRequest(merged, compVersion)));
       }
-      const pfKeys = ['pfApplicable','pfUan','pfMemberId'] as const;
-      const pfTouched = pfKeys.some(key => (merged as any)[key] !== (current as any)[key]);
+      const pfKeys: readonly (keyof StaffMember)[] = ['pfApplicable','pfUan','pfMemberId'];
+      const pfTouched = pfKeys.some(key => merged[key] !== current[key]);
       if (pfTouched) {
         const pfVersion = latestPf?.version ?? current.pfVersion ?? 0;
         promises.push(updatePfProfile(id, toPfProfileRequest(merged, pfVersion)));
       }
-      const esiKeys = ['esiApplicable','esiNumber'] as const;
-      const esiTouched = esiKeys.some(key => (merged as any)[key] !== (current as any)[key]);
+      const esiKeys: readonly (keyof StaffMember)[] = ['esiApplicable','esiNumber'];
+      const esiTouched = esiKeys.some(key => merged[key] !== current[key]);
       if (esiTouched) {
         const esiVersion = latestEsi?.version ?? current.esiVersion ?? 0;
         promises.push(updateEsiProfile(id, toEsiProfileRequest(merged, esiVersion)));
       }
       if (changes.documents) {
-        const previous = hydration.documents ?? [];
+        const previous = await listDocuments(id).catch(() => hydration.documents ?? []);
         const nextByType = new Map(changes.documents.filter(d => d.storedFileId).map(d => [d.type, d]));
         for (const document of previous) {
           if (!document.id) continue;
@@ -274,13 +307,16 @@ export function useStaffHydration(): {
         }
         for (const document of changes.documents) {
           if (!document.storedFileId) continue;
-          const sameId = previous.find(doc => doc.id && doc.storedFileId === document.storedFileId);
+          const sameId = previous.find(
+            doc => doc.id && ((document.id && doc.id === document.id) || doc.storedFileId === document.storedFileId),
+          );
           if (sameId?.id) {
-            if ((sameId.expiryDate?.slice(0,10) ?? '') !== (document.expiry ?? '')) {
-              const trimmedExpiry = document.expiry ? String(document.expiry).trim() : '';
+            const prevExpiry = sameId.expiryDate?.slice(0, 10) ?? '';
+            const nextExpiry = document.expiry ? String(document.expiry).trim().slice(0, 10) : '';
+            if (prevExpiry !== nextExpiry) {
               promises.push(updateDocument(id, sameId.id, {
-                expiryDate: trimmedExpiry || null,
-                clearExpiryDate: !trimmedExpiry,
+                expiryDate: nextExpiry || null,
+                clearExpiryDate: !nextExpiry,
                 rowVersion: sameId.version,
               }));
             }
@@ -296,7 +332,8 @@ export function useStaffHydration(): {
       }
       await Promise.all(promises);
       await reload();
-      return toStaffMember(employee, { ...hydration, compensation: latestComp ?? hydration.compensation, pf: latestPf ?? hydration.pf, esi: latestEsi ?? hydration.esi });
+      const refreshedDocs = changes.documents ? await listDocuments(id).catch(() => hydration.documents ?? []) : hydration.documents;
+      return toStaffMember(employee, { ...hydration, compensation: latestComp ?? hydration.compensation, pf: latestPf ?? hydration.pf, esi: latestEsi ?? hydration.esi, documents: refreshedDocs });
     },
     [staff, hydrationFor, employeesHook, reload],
   );
@@ -304,6 +341,7 @@ export function useStaffHydration(): {
   const removeStaff = useCallback(
     async (id: string): Promise<void> => {
       await employeesHook.remove(id);
+      window.dispatchEvent(new Event('washdoor:staff-changed'));
       await reload();
     },
     [employeesHook, reload],
